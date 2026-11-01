@@ -12,6 +12,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:path/path.dart' as p;
 import 'package:printing/printing.dart';
+import 'code_editing.dart';
 import 'code_highlighter.dart';
 import 'live_preview_controller.dart';
 import 'markdown_highlight_controller.dart';
@@ -1228,6 +1229,10 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
             ),
 
           // ── Formatting Toolbar (μόνο στο edit mode) ──────────────────
+          if (!_previewMode && _docType.isCode) ...[
+            const Divider(height: 1),
+            CodeKeyBar(controller: _bodyController, docType: _docType),
+          ],
           if (!_previewMode && !_docType.isCode) ...[
             const Divider(height: 1),
             Material(
@@ -1358,6 +1363,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
                 _note!.font,
                 TextStyle(fontSize: _note!.fontSize, height: 1.5),
               ),
+        inputFormatters: [CodeAutoIndentFormatter(() => _docType)],
         keyboardType: _docType.isCode ? TextInputType.multiline : null,
         autocorrect: !_docType.isCode,
         enableSuggestions: !_docType.isCode,
