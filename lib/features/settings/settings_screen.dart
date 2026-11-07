@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../core/daily_feature.dart';
 import '../../core/dev_mode.dart';
 import '../../core/encryption/encryption_service.dart';
 import '../../core/i18n.dart';
@@ -245,6 +246,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ? tr(context, el: 'Ενεργή — οι σημειώσεις προστατεύονται με τον κωδικό σου.', en: 'Enabled — your notes are protected by your passphrase.')
                     : tr(context, el: 'Ανενεργή — αυτόματο κλειδί συσκευής.', en: 'Disabled — automatic device key.')),
                 trailing: _hasPassphrase! ? null : FilledButton(onPressed: _setPassphraseDialog, child: Text(tr(context, el: 'Ορισμός', en: 'Set'))),
+              ),
+              const Divider(height: 32),
+
+              // ── Λειτουργίες / Features ────────────────────────────────────
+              _header(tr(context, el: 'Λειτουργίες', en: 'Features')),
+              ValueListenableBuilder<bool>(
+                valueListenable: DailyFeature.enabled,
+                builder: (context, daily, _) => SwitchListTile(
+                  secondary: const Icon(Icons.calendar_today_outlined),
+                  title: Text(tr(context, el: 'Καθημερινά', en: 'Daily log')),
+                  subtitle: Text(daily
+                      ? tr(context, el: 'Ενεργά — εμφανίζονται στην εφαρμογή', en: 'On — shown in the app')
+                      : tr(context,
+                          el: 'Ανενεργά — κρύβονται, χωρίς διαγραφή δεδομένων',
+                          en: 'Off — hidden, no data is deleted')),
+                  value: daily,
+                  onChanged: (v) => DailyFeature.setEnabled(v),
+                ),
               ),
               const Divider(height: 32),
 

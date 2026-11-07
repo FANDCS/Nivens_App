@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'dart:convert';
+import '../../core/daily_feature.dart';
 import '../../core/encryption/encryption_service.dart';
 import '../../core/i18n.dart';
 import '../../core/storage/app_database.dart';
@@ -192,29 +193,39 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Τα «Καθημερινά» μπορούν να κρυφτούν από τις Ρυθμίσεις (δεν
+    // διαγράφονται δεδομένα) — τότε μένει μόνο η καρτέλα Σημειώσεων.
+    return ValueListenableBuilder<bool>(
+      valueListenable: DailyFeature.enabled,
+      builder: (context, dailyEnabled, _) => _buildScaffold(context, dailyEnabled),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context, bool dailyEnabled) {
     final tabs = [
       _NotesTab(database: widget.database, onTapNote: (id) => _openNoteEditor(noteId: id)),
-      _DailyLogTab(database: widget.database, encryptionService: widget.encryptionService),
+      if (dailyEnabled) _DailyLogTab(database: widget.database, encryptionService: widget.encryptionService),
     ];
+    final tabIndex = dailyEnabled ? _tabIndex.clamp(0, tabs.length - 1).toInt() : 0;
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(_tabIndex == 0
+        title: Text(tabIndex == 0
             ? tr(context, el: 'Σημειώσεις', en: 'Notes')
             : tr(context, el: 'Καθημερινά', en: 'Daily log')),
         actions: [
-          if (_tabIndex == 0)
+          if (tabIndex == 0)
             IconButton(icon: const Icon(Icons.upload_file_outlined), tooltip: tr(context, el: 'Εισαγωγή', en: 'Import'), onPressed: _openImport),
-          if (_tabIndex == 1)
+          if (tabIndex == 1)
             IconButton(icon: const Icon(Icons.bar_chart_outlined), tooltip: tr(context, el: 'Στατιστικά', en: 'Statistics'), onPressed: _openStats),
           IconButton(
             icon: _isExportingAll
                 ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
                 : const Icon(Icons.ios_share_outlined),
-            tooltip: _tabIndex == 0
+            tooltip: tabIndex == 0
                 ? tr(context, el: 'Εξαγωγή σημειώσεων', en: 'Export notes')
                 : tr(context, el: 'Εξαγωγή καθημερινών', en: 'Export daily log'),
-            onPressed: _isExportingAll ? null : (_tabIndex == 0 ? _exportAllNotes : _exportAllDaily),
+            onPressed: _isExportingAll ? null : (tabIndex == 0 ? _exportAllNotes : _exportAllDaily),
           ),
           PopupMenuButton<String>(
             icon: const Icon(Icons.more_vert),
@@ -243,18 +254,20 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
-      body: tabs[_tabIndex],
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tabIndex,
-        onDestinationSelected: (i) => setState(() => _tabIndex = i),
-        destinations: [
-          NavigationDestination(icon: const Icon(Icons.note_outlined), selectedIcon: const Icon(Icons.note), label: tr(context, el: 'Σημειώσεις', en: 'Notes')),
-          NavigationDestination(icon: const Icon(Icons.calendar_today_outlined), selectedIcon: const Icon(Icons.calendar_today), label: tr(context, el: 'Καθημερινά', en: 'Daily log')),
-        ],
-      ),
+      body: tabs[tabIndex],
+      bottomNavigationBar: dailyEnabled
+          ? NavigationBar(
+              selectedIndex: tabIndex,
+              onDestinationSelected: (i) => setState(() => _tabIndex = i),
+              destinations: [
+                NavigationDestination(icon: const Icon(Icons.note_outlined), selectedIcon: const Icon(Icons.note), label: tr(context, el: 'Σημειώσεις', en: 'Notes')),
+                NavigationDestination(icon: const Icon(Icons.calendar_today_outlined), selectedIcon: const Icon(Icons.calendar_today), label: tr(context, el: 'Καθημερινά', en: 'Daily log')),
+              ],
+            )
+          : null,
       floatingActionButton: FloatingActionButton(
         onPressed: () {
-          if (_tabIndex == 0) {
+          if (tabIndex == 0) {
             _openNoteEditor();
           } else {
             showAddDailyEntryDialog(context: context, database: widget.database, encryptionService: widget.encryptionService);

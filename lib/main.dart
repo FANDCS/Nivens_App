@@ -6,6 +6,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 import 'core/dev_mode.dart';
+import 'core/daily_feature.dart';
+import 'core/i18n.dart';
 import 'core/encryption/encryption_service.dart';
 import 'core/storage/app_database.dart';
 import 'core/text_encoding.dart';
@@ -41,6 +43,7 @@ Future<void> main() async {
   // }
   final prefs = await SharedPreferences.getInstance();
   await DevMode.ensureLoaded();
+  await DailyFeature.ensureLoaded();
 
   if (supabaseUrl.isNotEmpty && supabaseAnonKey.isNotEmpty) {
     await Supabase.initialize(url: supabaseUrl, anonKey: supabaseAnonKey);
@@ -233,18 +236,23 @@ class _RootRouterState extends State<_RootRouter> {
       context: context,
       barrierDismissible: false,
       builder: (ctx) => SimpleDialog(
-        title: const Text('Άνοιγμα PDF'),
+        title: Text(tr(ctx, el: 'Άνοιγμα PDF', en: 'Open PDF')),
         children: [
           SimpleDialogOption(
             onPressed: () => Navigator.of(ctx).pop('view'),
-            child: const Row(children: [
-              Icon(Icons.picture_as_pdf_outlined), SizedBox(width: 12), Text('Προβολή ως PDF'),
+            child: Row(children: [
+              const Icon(Icons.picture_as_pdf_outlined),
+              const SizedBox(width: 16),
+              // Expanded: το κείμενο αναδιπλώνεται αντί να βγαίνει έξω από το πλαίσιο.
+              Expanded(child: Text(tr(ctx, el: 'Προβολή ως PDF', en: 'View as PDF'))),
             ]),
           ),
           SimpleDialogOption(
             onPressed: () => Navigator.of(ctx).pop('text'),
-            child: const Row(children: [
-              Icon(Icons.note_add_outlined), SizedBox(width: 12), Text('Εξαγωγή κειμένου σε σημείωση'),
+            child: Row(children: [
+              const Icon(Icons.note_add_outlined),
+              const SizedBox(width: 16),
+              Expanded(child: Text(tr(ctx, el: 'Εξαγωγή κειμένου σε σημείωση', en: 'Extract text into a note'))),
             ]),
           ),
         ],

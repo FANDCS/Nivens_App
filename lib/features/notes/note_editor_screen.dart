@@ -12,9 +12,6 @@ import 'package:image_picker/image_picker.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:path/path.dart' as p;
 import 'package:printing/printing.dart';
-import 'code_editing.dart';
-import 'code_highlighter.dart';
-import 'live_preview_controller.dart';
 import 'markdown_highlight_controller.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 import '../../core/dev_mode.dart';
@@ -82,7 +79,7 @@ class NoteEditorScreen extends StatefulWidget {
 
 class _NoteEditorScreenState extends State<NoteEditorScreen> {
   final _titleController = TextEditingController();
-  final _bodyController = LivePreviewController();
+  final _bodyController = MarkdownHighlightController();
   final _bodyFocusNode = FocusNode();
   NoteDocument? _note;
   bool _isLoading = true;
@@ -90,19 +87,11 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
   bool _isExporting = false;
 
   /// Ξεχωριστό από το "Preview mode" (_previewMode): ελέγχει ΜΟΝΟ πώς
-  /// αποδίδεται το edit mode:
-  ///  * Λειτουργία προγραμματιστή ΕΝΕΡΓΗ  → ελαφριά μορφοποίηση με τα
-  ///    σύμβολα markdown ορατά (η παλιά όψη «με ανενεργή λειτουργία»).
-  ///  * Λειτουργία προγραμματιστή ΑΝΕΝΕΡΓΗ → «σαν Προβολή»: αποδοσμένη
-  ///    μορφοποίηση με κρυμμένα σύμβολα (βλ. LivePreviewController).
-  void _applyDevModeToEditor() {
-    _bodyController.highlightEnabled = true; // η ελαφριά μορφοποίηση μένει πάντα
-    _bodyController.renderedMode = !DevMode.enabled.value;
-  }
-
+  /// αποδίδεται το edit mode — raw markdown (Λειτουργία προγραμματιστή
+  /// ενεργή) ή "σαν κλασικό note app" (μορφοποίηση χωρίς εμφανή σύμβολα).
   void _onDevModeChanged() {
     if (!mounted) return;
-    setState(_applyDevModeToEditor);
+    setState(() => _bodyController.highlightEnabled = !DevMode.enabled.value);
   }
 
   /// true αν υπάρχουν αλλαγές που δεν έχουν αποθηκευτεί ακόμα — μπαίνει
@@ -149,7 +138,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
   @override
   void initState() {
     super.initState();
-    _applyDevModeToEditor();
+    _bodyController.highlightEnabled = !DevMode.enabled.value;
     _originEncoding = widget.originEncoding;
     DevMode.enabled.addListener(_onDevModeChanged);
     _load();
@@ -213,47 +202,8 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
       _note = NoteDocument(title: '');
     }
     await _loadOverlay();
-    // Τύπος εγγράφου: από το αποθηκευμένο tag· αλλιώς από την κατάληξη του
-    // αρχείου που ανοίχτηκε· αλλιώς Κείμενο/Markdown (προεπιλογή).
-    var type = DocType.fromTags(_note!.tags);
-    if (type == DocType.markdown && !_note!.tags.any(DocType.isTypeTag)) {
-      type = DocType.fromFileName(widget.originFilePath);
-    }
-    _bodyController.docType = type;
     _history[0] = _bodyController.text;
     setState(() => _isLoading = false);
-  }
-
-  DocType get _docType => _bodyController.docType;
-
-  void _setDocType(DocType t) {
-    final tags = _note!.tags.where((x) => !DocType.isTypeTag(x)).toList();
-    if (t != DocType.markdown) tags.add(t.tag);
-    setState(() {
-      _note!.tags = tags;
-      _bodyController.docType = t;
-    });
-    _dirty = true;
-  }
-
-  Future<void> _pickDocType() async {
-    final picked = await showDialog<DocType>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: Text(tr(context, el: 'Τύπος εγγράφου', en: 'Document type')),
-        children: [
-          for (final d in DocType.values)
-            RadioListTile<DocType>(
-              value: d,
-              groupValue: _docType,
-              secondary: Icon(d.icon),
-              title: Text(tr(context, el: d.labelEl, en: d.labelEn)),
-              onChanged: (v) => Navigator.of(ctx).pop(v),
-            ),
-        ],
-      ),
-    );
-    if (picked != null) _setDocType(picked);
   }
 
   Future<void> _loadOverlay() async {
@@ -290,7 +240,19 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
       await _saveToOriginFile(showFeedback: false);
     }
     _dirty = false;
-    if (mounted) Navigator.of(context).pop();
+    // Ο χρήστης ΜΕΝΕΙ στη σημείωση μετά το Save (δεν κλείνει ο editor)·
+    // επιβεβαίωση με σύντομο μήνυμα. Το _note κρατά το ίδιο id, άρα τα
+    // επόμενα Save ενημερώνουν την ίδια σημείωση.
+    if (mounted) {
+      setState(() => _isSaving = false);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(
+          content: Text(tr(context, el: 'Αποθηκεύτηκε', en: 'Saved')),
+          duration: const Duration(seconds: 1),
+          behavior: SnackBarBehavior.floating,
+        ));
+    }
   }
 
   /// Ξαναγράφει το ΤΡΕΧΟΝ σώμα της σημείωσης στο εξωτερικό αρχείο από το
@@ -369,13 +331,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
     if (ok != true || !mounted) return;
     await (widget.database.update(widget.database.notes)
           ..where((n) => n.id.equals(_note!.id)))
-        .write(NotesCompanion(
-          isDeleted: const Value(true),
-          // Το updatedAt λειτουργεί ως «ώρα διαγραφής» για τον κάδο (αυτόματη
-          // οριστική διαγραφή μετά από 35 μέρες) — δεν χρειάζεται νέα στήλη.
-          updatedAt: Value(DateTime.now().toUtc()),
-          isSynced: const Value(false),
-        ));
+        .write(const NotesCompanion(isDeleted: Value(true)));
     if (mounted) Navigator.of(context).pop();
   }
 
@@ -753,7 +709,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
   Future<void> _importFile() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
-      allowedExtensions: ['md', 'txt', 'fnotes', 'json', 'pdf', 'docx', 'doc', 'rtf', 'java', 'py', 'css', 'dart', 'html', 'htm', 'js', 'php'],
+      allowedExtensions: ['md', 'txt', 'fnotes', 'json', 'pdf', 'docx', 'doc', 'rtf'],
     );
     if (result == null || result.files.isEmpty) return;
     final file = File(result.files.single.path!);
@@ -820,9 +776,6 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
         content = await file.readAsString();
       }
       _bodyController.text = content;
-      // Αρχείο κώδικα (.py, .java, …): αυτόματη επιλογή τύπου εγγράφου.
-      final imported = DocType.fromFileName(file.path);
-      if (imported.isCode) _setDocType(imported);
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Σφάλμα: $e')));
     }
@@ -1131,7 +1084,6 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
             tooltip: tr(context, el: 'Περισσότερα', en: 'More'),
             onSelected: (value) {
               switch (value) {
-                case 'doc_type': _pickDocType(); break;
                 case 'import': _importFile(); break;
                 case 'import_qr': _importViaQr(); break;
                 case 'export': _exportThisNote(); break;
@@ -1140,15 +1092,6 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
               }
             },
             itemBuilder: (ctx) => [
-              PopupMenuItem(
-                value: 'doc_type',
-                child: ListTile(
-                  leading: Icon(_docType.icon),
-                  title: Text(tr(context, el: 'Τύπος εγγράφου', en: 'Document type')),
-                  subtitle: Text(tr(context, el: _docType.labelEl, en: _docType.labelEn)),
-                  contentPadding: EdgeInsets.zero,
-                ),
-              ),
               PopupMenuItem(
                 value: 'import',
                 child: ListTile(
@@ -1210,7 +1153,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
               child: Wrap(
                 spacing: 6,
                 children: [
-                  for (final tag in _note!.tags.where((t) => !DocType.isTypeTag(t)))
+                  for (final tag in _note!.tags)
                     InputChip(
                       label: Text(tag),
                       onDeleted: _previewMode ? null : () => setState(() => _note!.tags = _note!.tags.where((t) => t != tag).toList()),
@@ -1229,11 +1172,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
             ),
 
           // ── Formatting Toolbar (μόνο στο edit mode) ──────────────────
-          if (!_previewMode && _docType.isCode) ...[
-            const Divider(height: 1),
-            CodeKeyBar(controller: _bodyController, docType: _docType),
-          ],
-          if (!_previewMode && !_docType.isCode) ...[
+          if (!_previewMode) ...[
             const Divider(height: 1),
             Material(
               color: Theme.of(context).colorScheme.surfaceContainerHighest,
@@ -1357,20 +1296,12 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
         maxLines: null,
         expands: true,
         textAlignVertical: TextAlignVertical.top,
-        style: _docType.isCode
-            ? TextStyle(fontSize: _note!.fontSize, height: 1.5, fontFamily: 'monospace')
-            : NoteFonts.style(
-                _note!.font,
-                TextStyle(fontSize: _note!.fontSize, height: 1.5),
-              ),
-        inputFormatters: [CodeAutoIndentFormatter(() => _docType)],
-        keyboardType: _docType.isCode ? TextInputType.multiline : null,
-        autocorrect: !_docType.isCode,
-        enableSuggestions: !_docType.isCode,
-        decoration: InputDecoration(
-          hintText: _docType.isCode
-              ? '// ${_docType.labelEn}...'
-              : '# Γράψε σε markdown...',
+        style: NoteFonts.style(
+          _note!.font,
+          TextStyle(fontSize: _note!.fontSize, height: 1.5),
+        ),
+        decoration: const InputDecoration(
+          hintText: '# Γράψε σε markdown...',
           border: InputBorder.none,
         ),
       ),
@@ -1425,25 +1356,6 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
     final text = _bodyController.text;
     if (text.trim().isEmpty) {
       return Center(child: Text(tr(context, el: '(κενή σημείωση)', en: '(empty note)'), style: const TextStyle(color: Colors.grey)));
-    }
-    if (_docType.isCode) {
-      // Έγγραφο κώδικα: Προβολή = ο κώδικας με χρωματισμό, μονόχωρη γραμματοσειρά.
-      final base = TextStyle(
-          fontSize: _note!.fontSize,
-          height: 1.5,
-          fontFamily: 'monospace',
-          color: Theme.of(context).colorScheme.onSurface);
-      return SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: SelectableText.rich(TextSpan(
-            style: base,
-            children: CodeHighlighter.highlight(
-                text, _docType, base, Theme.of(context).brightness),
-          )),
-        ),
-      );
     }
     return LayoutBuilder(
       builder: (context, constraints) {

@@ -154,13 +154,13 @@ class _ImportScreenState extends State<ImportScreen> {
           SimpleDialogOption(
             onPressed: () => Navigator.of(ctx).pop(true),
             child: Row(children: [
-              const Icon(Icons.picture_as_pdf_outlined), const SizedBox(width: 12), Text(tr(context, el: 'Προβολή ως PDF', en: 'View as PDF')),
+              const Icon(Icons.picture_as_pdf_outlined), const SizedBox(width: 16), Expanded(child: Text(tr(context, el: 'Προβολή ως PDF', en: 'View as PDF'))),
             ]),
           ),
           SimpleDialogOption(
             onPressed: () => Navigator.of(ctx).pop(false),
             child: Row(children: [
-              const Icon(Icons.text_snippet_outlined), const SizedBox(width: 12), Text(tr(context, el: 'Εξαγωγή κειμένου σε νέα σημείωση', en: 'Extract text into a new note')),
+              const Icon(Icons.text_snippet_outlined), const SizedBox(width: 16), Expanded(child: Text(tr(context, el: 'Εξαγωγή κειμένου σε νέα σημείωση', en: 'Extract text into a new note'))),
             ]),
           ),
         ],
