@@ -1,10 +1,13 @@
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path/path.dart' as p;
+import 'package:pdfrx/pdfrx.dart' as rx;
 import 'package:printing/printing.dart' as pr;
 import 'package:syncfusion_flutter_pdf/pdf.dart' as sf;
 
@@ -94,15 +97,36 @@ class _Notes {
 }
 
 class _PageImg {
-  final Uint8List png;
+  final ui.Image image; // αποδομένη σελίδα (χωρίς PNG encode/decode)
   final double aspect; // πλάτος / ύψος
-  const _PageImg(this.png, this.aspect);
+  const _PageImg(this.image, this.aspect);
 }
 
 class _TextResult {
   final _Txt? value;
   final bool deleted;
   const _TextResult(this.value, {this.deleted = false});
+}
+
+/// Αποτέλεσμα ανάγνωσης της δομής του PDF (στέλνεται από το isolate).
+class _PdfInfo {
+  final int count;
+  final List<bool> rotated;
+  const _PdfInfo(this.count, this.rotated);
+}
+
+/// Τρέχει ΜΟΝΟ μέσα στο isolate. Δεν πιάνει τίποτα από το State.
+_PdfInfo _readPdfInfo(String path) {
+  final doc = sf.PdfDocument(inputBytes: File(path).readAsBytesSync());
+  try {
+    final n = doc.pages.count;
+    final rot = <bool>[
+      for (var i = 0; i < n; i++) doc.pages[i].rotation != sf.PdfPageRotateAngle.rotateAngle0,
+    ];
+    return _PdfInfo(n, rot);
+  } finally {
+    doc.dispose();
+  }
 }
 
 class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
@@ -117,6 +141,7 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
   ];
 
   Uint8List? _bytes;
+  rx.PdfDocument? _doc; // ανοίγει ΜΙΑ φορά, σελίδες αποδίδονται on demand
   String? _error;
   int _pageCount = 0;
   List<bool> _rotated = const [];
@@ -157,6 +182,11 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
   @override
   void dispose() {
     _zoom.dispose();
+    _doc?.dispose();
+    for (final img in _images.values) {
+      img.image.dispose();
+    }
+    _images.clear();
     super.dispose();
   }
 
@@ -164,18 +194,24 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
 
   Future<void> _load() async {
     try {
-      final bytes = await File(widget.filePath).readAsBytes();
-      final doc = sf.PdfDocument(inputBytes: bytes);
-      final count = doc.pages.count;
-      final rotated = <bool>[
-        for (var i = 0; i < count; i++) doc.pages[i].rotation != sf.PdfPageRotateAngle.rotateAngle0,
-      ];
-      doc.dispose();
+      // Το βαρύ parse του PDF (μέτρηση σελίδων + rotation) γίνεται σε
+      // ξεχωριστό isolate, ώστε να μην «κολλάει» η UI σε μεγάλα αρχεία.
+      final path = widget.filePath;
+      final bytes = await File(path).readAsBytes();
+      // compute() παίρνει top-level συνάρτηση + όρισμα: χωρίς closure, άρα
+      // δεν σέρνει το context του async (που δεν στέλνεται σε isolate).
+      final info = await compute(_readPdfInfo, path);
       if (!mounted) return;
+      final doc = await rx.PdfDocument.openFile(path);
+      if (!mounted) {
+        doc.dispose();
+        return;
+      }
+      _doc = doc;
       setState(() {
         _bytes = bytes;
-        _pageCount = count;
-        _rotated = rotated;
+        _pageCount = doc.pages.length;
+        _rotated = info.rotated;
       });
       await _ensurePage(0);
       _prefetch(1);
@@ -185,20 +221,30 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
   }
 
   Future<void> _ensurePage(int i) async {
-    final bytes = _bytes;
-    if (bytes == null || i < 0 || i >= _pageCount) return;
+    final doc = _doc;
+    if (doc == null || i < 0 || i >= _pageCount) return;
     if (_images.containsKey(i) || _loading.contains(i)) return;
     _loading.add(i);
     try {
-      await for (final r in pr.Printing.raster(bytes, pages: [i], dpi: 144)) {
-        final png = await r.toPng();
-        _images[i] = _PageImg(png, r.width / r.height);
+      final page = doc.pages[i];
+      const targetW = 1600; // px, αρκετό για ευκρινές zoom έως 6x
+      final targetH = (page.height * targetW / page.width).round();
+      final pdfImage = await page.render(
+        fullWidth: targetW.toDouble(),
+        fullHeight: targetH.toDouble(),
+      );
+      if (pdfImage == null) throw 'Η σελίδα $i δεν αποδόθηκε';
+      try {
+        final image = await pdfImage.createImage();
+        _images[i] = _PageImg(image, image.width / image.height);
+      } finally {
+        pdfImage.dispose();
       }
       // Κρατάμε στη μνήμη μόνο τις κοντινές σελίδες.
       if (_images.length > 8) {
         final far = _images.keys.where((k) => (k - _page).abs() > 3).toList();
         for (final k in far) {
-          _images.remove(k);
+          _images.remove(k)?.image.dispose();
         }
       }
     } catch (e) {
@@ -829,7 +875,7 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
         child: Stack(
           clipBehavior: Clip.hardEdge,
           children: [
-            Positioned.fill(child: Image.memory(img.png, fit: BoxFit.fill, gaplessPlayback: true)),
+            Positioned.fill(child: RawImage(image: img.image, fit: BoxFit.fill)),
             Positioned.fill(
               child: IgnorePointer(
                 child: CustomPaint(painter: _StrokePainter(notes.strokes, liveStroke)),
