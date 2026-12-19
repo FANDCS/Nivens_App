@@ -13,6 +13,8 @@ import 'package:syncfusion_flutter_pdf/pdf.dart' as sf;
 
 import '../../core/i18n.dart';
 import '../../core/storage/nivens_folder.dart';
+import 'pdf_page_manager.dart';
+import 'pdf_page_ops.dart';
 import 'pdf_viewer_screen.dart';
 
 /// Σχολιασμός PDF: ζωγραφιά (στυλό / μαρκαδόρος / γόμα) και πλαίσια κειμένου
@@ -37,7 +39,9 @@ import 'pdf_viewer_screen.dart';
 class PdfAnnotateScreen extends StatefulWidget {
   final String filePath;
   final String? title;
-  const PdfAnnotateScreen({super.key, required this.filePath, this.title});
+  /// Σελίδα (0-based) στην οποία ανοίγει — η σελίδα που ήσουν στην Προβολή.
+  final int initialPage;
+  const PdfAnnotateScreen({super.key, required this.filePath, this.title, this.initialPage = 0});
 
   @override
   State<PdfAnnotateScreen> createState() => _PdfAnnotateScreenState();
@@ -116,8 +120,8 @@ class _PdfInfo {
 }
 
 /// Τρέχει ΜΟΝΟ μέσα στο isolate. Δεν πιάνει τίποτα από το State.
-_PdfInfo _readPdfInfo(String path) {
-  final doc = sf.PdfDocument(inputBytes: File(path).readAsBytesSync());
+_PdfInfo _readPdfInfo(Uint8List bytes) {
+  final doc = sf.PdfDocument(inputBytes: bytes);
   try {
     final n = doc.pages.count;
     final rot = <bool>[
@@ -150,7 +154,17 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
   final Map<int, _PageImg> _images = {};
   final Set<int> _loading = {};
 
-  final TransformationController _zoom = TransformationController();
+  // Συνεχής προβολή: όλες οι σελίδες σε κάθετη λίστα (lazy), zoom = πλάτος σελίδας.
+  final ScrollController _scroll = ScrollController();
+  List<double> _aspects = const []; // πλάτος / ύψος ανά σελίδα
+  List<double> _offsets = const []; // y της κάθε σελίδας μέσα στη λίστα
+  double _pageW = 0;
+  int? _pendingJump; // μετάβαση στη σελίδα της Προβολής μόλις στηθεί η λίστα
+  double _zoomF = 1.0;
+  static const double _gap = 8;
+  final Map<int, Offset> _pointers = {};
+  double? _pinchStartDist;
+  double _pinchStartZoom = 1.0;
 
   _Tool _tool = _Tool.hand;
   final Map<_Tool, Color> _colors = {
@@ -176,12 +190,15 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_onScroll);
+    _page = widget.initialPage;
+    _pendingJump = widget.initialPage > 0 ? widget.initialPage : null;
     _load();
   }
 
   @override
   void dispose() {
-    _zoom.dispose();
+    _scroll.dispose();
     _doc?.dispose();
     for (final img in _images.values) {
       img.image.dispose();
@@ -194,30 +211,39 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
 
   Future<void> _load() async {
     try {
-      // Το βαρύ parse του PDF (μέτρηση σελίδων + rotation) γίνεται σε
-      // ξεχωριστό isolate, ώστε να μην «κολλάει» η UI σε μεγάλα αρχεία.
-      final path = widget.filePath;
-      final bytes = await File(path).readAsBytes();
-      // compute() παίρνει top-level συνάρτηση + όρισμα: χωρίς closure, άρα
-      // δεν σέρνει το context του async (που δεν στέλνεται σε isolate).
-      final info = await compute(_readPdfInfo, path);
-      if (!mounted) return;
-      final doc = await rx.PdfDocument.openFile(path);
-      if (!mounted) {
-        doc.dispose();
-        return;
-      }
-      _doc = doc;
-      setState(() {
-        _bytes = bytes;
-        _pageCount = doc.pages.length;
-        _rotated = info.rotated;
-      });
-      await _ensurePage(0);
-      _prefetch(1);
+      final bytes = await File(widget.filePath).readAsBytes();
+      await _installBytes(bytes);
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     }
+  }
+
+  /// Φορτώνει (ή αντικαθιστά) το έγγραφο από bytes. Το βαρύ parse γίνεται σε
+  /// isolate· το `compute` παίρνει top-level συνάρτηση, χωρίς closure.
+  Future<void> _installBytes(Uint8List bytes) async {
+    final info = await compute(_readPdfInfo, bytes);
+    final doc = await rx.PdfDocument.openData(bytes);
+    if (!mounted) {
+      doc.dispose();
+      return;
+    }
+    final old = _doc;
+    for (final img in _images.values) {
+      img.image.dispose();
+    }
+    _images.clear();
+    _loading.clear();
+    _doc = doc;
+    old?.dispose();
+    setState(() {
+      _bytes = bytes;
+      _pageCount = doc.pages.length;
+      _rotated = info.rotated;
+      _aspects = [for (final pg in doc.pages) pg.width / pg.height];
+      _offsets = const [];
+      _pageW = 0;
+      _page = math.min(_page, math.max(0, _pageCount - 1));
+    });
   }
 
   Future<void> _ensurePage(int i) async {
@@ -227,47 +253,153 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
     _loading.add(i);
     try {
       final page = doc.pages[i];
-      const targetW = 1600; // px, αρκετό για ευκρινές zoom έως 6x
+      const targetW = 1600; // px
       final targetH = (page.height * targetW / page.width).round();
       final pdfImage = await page.render(
         fullWidth: targetW.toDouble(),
         fullHeight: targetH.toDouble(),
       );
-      if (pdfImage == null) throw 'Η σελίδα $i δεν αποδόθηκε';
+      if (pdfImage == null) throw 'Η σελίδα ${i + 1} δεν αποδόθηκε';
       try {
         final image = await pdfImage.createImage();
-        _images[i] = _PageImg(image, image.width / image.height);
+        if (!identical(doc, _doc)) {
+          image.dispose(); // το έγγραφο άλλαξε στο μεταξύ
+        } else {
+          _images[i] = _PageImg(image, image.width / image.height);
+        }
       } finally {
         pdfImage.dispose();
       }
       // Κρατάμε στη μνήμη μόνο τις κοντινές σελίδες.
-      if (_images.length > 8) {
-        final far = _images.keys.where((k) => (k - _page).abs() > 3).toList();
+      if (_images.length > 6) {
+        final far = _images.keys.where((k) => (k - _page).abs() > 2).toList();
         for (final k in far) {
           _images.remove(k)?.image.dispose();
         }
       }
     } catch (e) {
-      if (mounted && _images.isEmpty) _error = '$e';
+      if (mounted && identical(doc, _doc) && _images.isEmpty) _error = '$e';
     } finally {
-      _loading.remove(i);
+      if (identical(doc, _doc)) _loading.remove(i);
       if (mounted) setState(() {});
     }
   }
 
-  void _prefetch(int i) {
-    if (i >= 0 && i < _pageCount) _ensurePage(i);
+  void _layout(double viewW) {
+    final w = (viewW - 24) * _zoomF;
+    if ((w - _pageW).abs() < 0.5 && _offsets.length == _aspects.length) return;
+    _pageW = w;
+    final offs = <double>[];
+    var y = _gap;
+    for (final a in _aspects) {
+      offs.add(y);
+      y += w / a + _gap;
+    }
+    _offsets = offs;
+  }
+
+  void _onScroll() {
+    if (_offsets.isEmpty || !_scroll.hasClients) return;
+    final off = _scroll.offset + 24;
+    var lo = 0;
+    var hi = _offsets.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) >> 1;
+      if (_offsets[mid] <= off) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (lo != _page) setState(() => _page = lo);
   }
 
   void _goTo(int i) {
-    if (i < 0 || i >= _pageCount || i == _page) return;
+    if (i < 0 || i >= _pageCount || i >= _offsets.length || !_scroll.hasClients) return;
+    final target = math.min(_offsets[i] - _gap, _scroll.position.maxScrollExtent);
+    _scroll.jumpTo(math.max(0.0, target));
     setState(() {
       _page = i;
-      _zoom.value = Matrix4.identity();
       _livePts = null;
     });
-    _ensurePage(i);
-    _prefetch(i + 1);
+  }
+
+  void _setZoomF(double z) {
+    final value = z.clamp(1.0, 4.0).toDouble();
+    if ((value - _zoomF).abs() < 0.001) return;
+    final ratio = value / _zoomF;
+    final off = _scroll.hasClients ? _scroll.offset * ratio : 0.0;
+    setState(() => _zoomF = value);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scroll.hasClients) {
+        _scroll.jumpTo(off.clamp(0.0, _scroll.position.maxScrollExtent).toDouble());
+      }
+    });
+  }
+
+  // Pinch με δύο δάχτυλα (Listener: δεν μπαίνει στην «αρένα» των gestures,
+  // άρα δεν μπλοκάρει το scroll ή το σχέδιο).
+  double _pinchDist() {
+    final v = _pointers.values.toList();
+    return (v[0] - v[1]).distance;
+  }
+
+  void _onPointerDown(PointerDownEvent e) {
+    _pointers[e.pointer] = e.position;
+    if (_pointers.length == 2) {
+      _pinchStartDist = _pinchDist();
+      _pinchStartZoom = _zoomF;
+    }
+  }
+
+  void _onPointerMove(PointerMoveEvent e) {
+    if (!_pointers.containsKey(e.pointer)) return;
+    _pointers[e.pointer] = e.position;
+    final d0 = _pinchStartDist;
+    if (_pointers.length == 2 && d0 != null && d0 > 10) {
+      _setZoomF(_pinchStartZoom * _pinchDist() / d0);
+    }
+  }
+
+  void _onPointerUp(PointerEvent e) {
+    _pointers.remove(e.pointer);
+    if (_pointers.length < 2) _pinchStartDist = null;
+  }
+
+  // ── Διαχείριση σελίδων ───────────────────────────────────────────────────
+
+  Future<void> _openPageManager() async {
+    final bytes = _bytes;
+    if (bytes == null || _exporting) return;
+    final result = await Navigator.of(context).push<PageManagerResult>(
+      MaterialPageRoute(builder: (_) => PdfPageManagerScreen(sourceBytes: bytes, pageCount: _pageCount)),
+    );
+    if (result == null || !mounted) return;
+    setState(() => _exporting = true);
+    try {
+      final newBytes = await compute(rebuildPdf, RebuildRequest([bytes, ...result.extraSources], result.items));
+      // Τα σχόλια ακολουθούν τις σελίδες τους στη νέα θέση τους.
+      final newNotes = <int, _Notes>{};
+      for (var n = 0; n < result.items.length; n++) {
+        final it = result.items[n];
+        if (it.source != 0) continue;
+        final old = _notes[it.page];
+        if (old != null && !old.isEmpty) newNotes[n] = old;
+      }
+      _undo.clear();
+      _redo.clear();
+      _notes = newNotes;
+      _dirty = true;
+      await _installBytes(newBytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${tr(context, el: 'Αποτυχία αλλαγής σελίδων', en: 'Could not change pages')}: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
   }
 
   // ── Αλλαγές + undo ───────────────────────────────────────────────────────
@@ -698,6 +830,11 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
           title: Text(widget.title ?? tr(context, el: 'Σχολιασμός PDF', en: 'Annotate PDF'), overflow: TextOverflow.ellipsis),
           actions: [
             IconButton(
+              icon: const Icon(Icons.auto_awesome_motion_outlined),
+              tooltip: tr(context, el: 'Σελίδες (αφαίρεση / μετακίνηση / προσθήκη)', en: 'Pages (remove / move / add)'),
+              onPressed: _openPageManager,
+            ),
+            IconButton(
               icon: const Icon(Icons.undo),
               tooltip: tr(context, el: 'Αναίρεση', en: 'Undo'),
               onPressed: _undo.isEmpty ? null : _doUndo,
@@ -753,10 +890,15 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
                   child: Text('${tr(context, el: 'Αδυναμία ανοίγματος PDF', en: 'Unable to open PDF')}\n$_error', textAlign: TextAlign.center),
                 ),
               )
-            : Column(
+            : Stack(
                 children: [
-                  Expanded(child: _pageArea(cs)),
-                  _toolbar(cs),
+                  Positioned.fill(child: _pageArea(cs)),
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 16,
+                    child: SafeArea(top: false, child: Center(child: _toolbar(cs))),
+                  ),
                 ],
               ),
       ),
@@ -764,40 +906,52 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
   }
 
   Widget _pageArea(ColorScheme cs) {
-    final img = _images[_page];
-    if (_bytes == null || img == null) {
+    if (_doc == null || _pageCount == 0) {
       return const Center(child: CircularProgressIndicator());
     }
-    final locked = _rotated.length > _page && _rotated[_page];
+    // Με στυλό/μαρκαδόρο/γόμα η κύλιση κλειδώνει (αλλιώς το σχέδιο θα
+    // μετακινούσε τη λίστα)· με «Κύλιση» ή «Κείμενο» κυλάει κανονικά.
+    final scrollLocked = _tool == _Tool.pen || _tool == _Tool.marker || _tool == _Tool.eraser;
+    final lockedPage = _rotated.length > _page && _rotated[_page];
     return Stack(
       children: [
         Positioned.fill(
           child: LayoutBuilder(builder: (context, c) {
-            const margin = 12.0;
-            final availW = c.maxWidth - 2 * margin;
-            final availH = c.maxHeight - 2 * margin;
-            var w = availW;
-            var h = w / img.aspect;
-            if (h > availH) {
-              h = availH;
-              w = h * img.aspect;
+            _layout(c.maxWidth);
+            final jump = _pendingJump;
+            if (jump != null) {
+              _pendingJump = null;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _goTo(jump);
+              });
             }
-            final hand = _tool == _Tool.hand || locked;
-            return InteractiveViewer(
-              transformationController: _zoom,
-              minScale: 1,
-              maxScale: 6,
-              panEnabled: hand,
-              scaleEnabled: hand,
-              child: SizedBox(
-                width: c.maxWidth,
-                height: c.maxHeight,
-                child: Center(child: _canvas(img, Size(w, h), locked)),
+            final contentW = math.max(c.maxWidth, _pageW + 24);
+            const noScroll = NeverScrollableScrollPhysics();
+            return Listener(
+              onPointerDown: _onPointerDown,
+              onPointerMove: _onPointerMove,
+              onPointerUp: _onPointerUp,
+              onPointerCancel: _onPointerUp,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: scrollLocked ? noScroll : null,
+                child: SizedBox(
+                  width: contentW,
+                  height: c.maxHeight,
+                  child: ListView.builder(
+                    controller: _scroll,
+                    physics: scrollLocked ? noScroll : null,
+                    padding: const EdgeInsets.only(top: _gap, bottom: 190),
+                    itemCount: _pageCount,
+                    cacheExtent: c.maxHeight,
+                    itemBuilder: (context, i) => _pageItem(i),
+                  ),
+                ),
               ),
             );
           }),
         ),
-        if (locked)
+        if (lockedPage)
           Positioned(
             top: 8,
             left: 16,
@@ -818,11 +972,38 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
     );
   }
 
-  Widget _canvas(_PageImg img, Size s, bool locked) {
-    final notes = _n(_page);
+  Widget _pageItem(int i) {
+    final aspect = i < _aspects.length ? _aspects[i] : 0.7;
+    final h = _pageW / aspect;
+    final img = _images[i];
+    if (img == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _ensurePage(i);
+      });
+    }
+    final locked = _rotated.length > i && _rotated[i];
+    return SizedBox(
+      height: h + _gap,
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: img == null
+            ? Container(
+                width: _pageW,
+                height: h,
+                color: Colors.white,
+                alignment: Alignment.center,
+                child: const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2)),
+              )
+            : _canvas(img, Size(_pageW, h), locked, i),
+      ),
+    );
+  }
+
+  Widget _canvas(_PageImg img, Size s, bool locked, int pageIdx) {
+    final notes = _n(pageIdx);
     final drawing = !locked && (_tool == _Tool.pen || _tool == _Tool.marker);
     final live = _livePts;
-    final liveStroke = (drawing && live != null && live.isNotEmpty)
+    final liveStroke = (drawing && pageIdx == _page && live != null && live.isNotEmpty)
         ? _Stroke(live, _colors[_tool] ?? _palette[0], (_widths[_tool] ?? 3) / _refWidth, _tool == _Tool.marker)
         : null;
 
@@ -866,24 +1047,29 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
       }
     }
 
-    return Material(
-      elevation: 3,
-      color: Colors.white,
-      child: SizedBox(
-        width: s.width,
-        height: s.height,
-        child: Stack(
-          clipBehavior: Clip.hardEdge,
-          children: [
-            Positioned.fill(child: RawImage(image: img.image, fit: BoxFit.fill)),
-            Positioned.fill(
-              child: IgnorePointer(
-                child: CustomPaint(painter: _StrokePainter(notes.strokes, liveStroke)),
+    // Η σελίδα που αγγίζεται γίνεται «ενεργή»: όλα τα εργαλεία (στυλό, γόμα,
+    // κείμενο) δουλεύουν πάνω στο `_page`.
+    return Listener(
+      onPointerDown: (_) => _page = pageIdx,
+      child: Material(
+        elevation: 3,
+        color: Colors.white,
+        child: SizedBox(
+          width: s.width,
+          height: s.height,
+          child: Stack(
+            clipBehavior: Clip.hardEdge,
+            children: [
+              Positioned.fill(child: RawImage(image: img.image, fit: BoxFit.fill)),
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: CustomPaint(painter: _StrokePainter(notes.strokes, liveStroke)),
+                ),
               ),
-            ),
-            if (gestureLayer != null) Positioned.fill(child: gestureLayer),
-            for (final t in notes.texts) _textBox(t, s, drawing),
-          ],
+              if (gestureLayer != null) Positioned.fill(child: gestureLayer),
+              for (final t in notes.texts) _textBox(t, s, drawing),
+            ],
+          ),
         ),
       ),
     );
@@ -941,49 +1127,147 @@ class _PdfAnnotateScreenState extends State<PdfAnnotateScreen> {
     );
   }
 
+  /// Ίδια εμφάνιση με την Προβολή: πλωτές «κάψουλες» πάνω από τις σελίδες
+  /// (όχι σταθερή μπάρα που τρώει χώρο).
   Widget _toolbar(ColorScheme cs) {
     final hasOptions = _tool == _Tool.pen || _tool == _Tool.marker || _tool == _Tool.text;
-    return Material(
-      color: cs.surfaceContainerHigh,
-      elevation: 8,
-      child: SafeArea(
-        top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (hasOptions) _optionsRow(cs),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 6, 8, 2),
-              child: Row(
-                children: [
-                  _toolButton(Icons.pan_tool_alt_outlined, tr(context, el: 'Ζουμ', en: 'Zoom'), _Tool.hand, cs),
-                  _toolButton(Icons.edit_outlined, tr(context, el: 'Στυλό', en: 'Pen'), _Tool.pen, cs),
-                  _toolButton(Icons.brush_outlined, tr(context, el: 'Μαρκαδόρος', en: 'Marker'), _Tool.marker, cs),
-                  _toolButton(Icons.cleaning_services_outlined, tr(context, el: 'Γόμα', en: 'Eraser'), _Tool.eraser, cs),
-                  _toolButton(Icons.text_fields, tr(context, el: 'Κείμενο', en: 'Text'), _Tool.text, cs),
-                ],
-              ),
+    Widget capsule(Widget child) => Material(
+          color: cs.surfaceContainerHighest,
+          elevation: 6,
+          shadowColor: Colors.black54,
+          shape: const StadiumBorder(),
+          child: child,
+        );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (hasOptions)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+            child: Material(
+              color: cs.surfaceContainerHighest,
+              elevation: 6,
+              shadowColor: Colors.black54,
+              borderRadius: BorderRadius.circular(20),
+              clipBehavior: Clip.antiAlias,
+              child: _optionsRow(cs),
             ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+          ),
+        capsule(
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _toolIcon(Icons.pan_tool_alt_outlined, tr(context, el: 'Κύλιση', en: 'Scroll'), _Tool.hand, cs),
+                _toolIcon(Icons.edit_outlined, tr(context, el: 'Στυλό', en: 'Pen'), _Tool.pen, cs),
+                _toolIcon(Icons.brush_outlined, tr(context, el: 'Μαρκαδόρος', en: 'Marker'), _Tool.marker, cs),
+                _toolIcon(Icons.cleaning_services_outlined, tr(context, el: 'Γόμα', en: 'Eraser'), _Tool.eraser, cs),
+                _toolIcon(Icons.text_fields, tr(context, el: 'Κείμενο', en: 'Text'), _Tool.text, cs),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        capsule(
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
                 IconButton(
                   icon: const Icon(Icons.chevron_left),
                   tooltip: tr(context, el: 'Προηγούμενη σελίδα', en: 'Previous page'),
                   onPressed: _page > 0 ? () => _goTo(_page - 1) : null,
                 ),
-                Text('${_page + 1} / $_pageCount', style: const TextStyle(fontWeight: FontWeight.w600)),
+                InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: _askPage,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                    child: Text(
+                      '${_page + 1} / $_pageCount',
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontFeatures: [ui.FontFeature.tabularFigures()]),
+                    ),
+                  ),
+                ),
                 IconButton(
                   icon: const Icon(Icons.chevron_right),
                   tooltip: tr(context, el: 'Επόμενη σελίδα', en: 'Next page'),
                   onPressed: _page < _pageCount - 1 ? () => _goTo(_page + 1) : null,
                 ),
+                SizedBox(height: 24, child: VerticalDivider(width: 12, color: cs.outlineVariant)),
+                IconButton(
+                  icon: const Icon(Icons.remove),
+                  tooltip: tr(context, el: 'Σμίκρυνση', en: 'Zoom out'),
+                  onPressed: _zoomF > 1.0 ? () => _setZoomF(_zoomF - 0.25) : null,
+                ),
+                InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () => _setZoomF(1.0),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+                    child: SizedBox(
+                      width: 44,
+                      child: Text('${(_zoomF * 100).round()}%', textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.add),
+                  tooltip: tr(context, el: 'Μεγέθυνση', en: 'Zoom in'),
+                  onPressed: _zoomF < 4.0 ? () => _setZoomF(_zoomF + 0.25) : null,
+                ),
               ],
             ),
-          ],
+          ),
         ),
-      ),
+      ],
     );
+  }
+
+  Widget _toolIcon(IconData icon, String tooltip, _Tool tool, ColorScheme cs) {
+    final on = _tool == tool;
+    return IconButton(
+      icon: Icon(icon),
+      tooltip: tooltip,
+      isSelected: on,
+      style: IconButton.styleFrom(
+        backgroundColor: on ? cs.primaryContainer : Colors.transparent,
+        foregroundColor: on ? cs.onPrimaryContainer : cs.onSurfaceVariant,
+      ),
+      onPressed: () => setState(() {
+        _tool = tool;
+        _livePts = null;
+      }),
+    );
+  }
+
+  Future<void> _askPage() async {
+    if (_pageCount == 0) return;
+    final c = TextEditingController(text: '${_page + 1}');
+    final page = await showDialog<int>(
+      context: context,
+      builder: (ctx) {
+        void submit() => Navigator.of(ctx).pop(int.tryParse(c.text.trim()));
+        return AlertDialog(
+          title: Text(tr(ctx, el: 'Μετάβαση σε σελίδα', en: 'Go to page')),
+          content: TextField(
+            controller: c,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: InputDecoration(suffixText: '/ $_pageCount', border: const OutlineInputBorder()),
+            onSubmitted: (_) => submit(),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(), child: Text(tr(ctx, el: 'Άκυρο', en: 'Cancel'))),
+            FilledButton(onPressed: submit, child: Text(tr(ctx, el: 'Μετάβαση', en: 'Go'))),
+          ],
+        );
+      },
+    );
+    c.dispose();
+    if (page != null && page >= 1 && page <= _pageCount) _goTo(page - 1);
   }
 
   Widget _optionsRow(ColorScheme cs) {

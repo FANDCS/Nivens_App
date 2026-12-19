@@ -125,7 +125,9 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
   /// Προσωρινή απόκρυψη του overlay (π.χ. για να δεις τι κρύβει από κάτω).
   bool _overlayVisible = true;
 
-  static const double _minZoom = 0.5;
+  // 1.0: όχι σμίκρυνση κάτω από το πλάτος της οθόνης, ώστε μια μικρή
+  // σημείωση να μη «χάνεται» μέσα στο σκούρο πλαίσιο.
+  static const double _minZoom = 1.0;
   static const double _maxZoom = 8.0;
   Size _previewViewportSize = Size.zero;
   TapDownDetails? _lastDoubleTapDetails;
@@ -1445,13 +1447,19 @@ class _NoteEditorScreenState extends State<NoteEditorScreen> {
           transformationController: _zoomController,
           minScale: _minZoom,
           maxScale: _maxZoom,
-          // Επιτρέπουμε λίγο «αέρα» γύρω-γύρω ώστε να μπορείς να σύρεις
-          // τη σελίδα όταν είσαι ζουμαρισμένος.
-          boundaryMargin: const EdgeInsets.all(200),
+          // Χωρίς «αέρα» γύρω-γύρω: το ζουμ επιτρέπεται, αλλά η σημείωση δεν
+          // μπορεί να σύρεται έξω από την οθόνη (ούτε όταν είναι μικρή).
+          boundaryMargin: EdgeInsets.zero,
           panEnabled: true,
           scaleEnabled: true,
           onInteractionEnd: (_) {
             final z = _zoomController.value.getMaxScaleOnAxis();
+            // Στο 100% η σημείωση επιστρέφει πάντα στη θέση της.
+            if (z <= 1.01) {
+              _zoomController.value = Matrix4.identity();
+              if (_zoomLevel != 1.0) setState(() => _zoomLevel = 1.0);
+              return;
+            }
             if ((z - _zoomLevel).abs() > 0.01) setState(() => _zoomLevel = z);
           },
           child: SizedBox(

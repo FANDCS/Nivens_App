@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:gal/gal.dart';
 import 'package:path/path.dart' as p;
 
 import '../../core/storage/nivens_folder.dart';
@@ -35,7 +36,7 @@ class ImageExportService {
 
   static Future<List<Uint8List>> captureBoundary(
     RenderRepaintBoundary boundary, {
-    double pixelRatio = 2.0,
+    double pixelRatio = 3.0, // υψηλή ποιότητα (ήταν 2.0)
   }) async {
     var ratio = pixelRatio;
     final h = boundary.size.height;
@@ -92,7 +93,7 @@ class ImageExportService {
     required Color background,
     TextScaler textScaler = TextScaler.noScaling,
     EdgeInsets padding = const EdgeInsets.all(16),
-    double pixelRatio = 2.0,
+    double pixelRatio = 3.0, // υψηλή ποιότητα (ήταν 2.0)
   }) async {
     final painter = TextPainter(
       text: span,
@@ -168,6 +169,11 @@ class ImageExportService {
       final path = p.join(dir.path, '${baseName}_$stamp$suffix.png');
       await File(path).writeAsBytes(pngs[i]);
       paths.add(path);
+      // Και στη συλλογή της συσκευής (άλμπουμ «Nivens»). Αν δεν δοθεί
+      // άδεια ή αποτύχει, η εικόνα μένει τουλάχιστον στον φάκελο exports.
+      try {
+        await Gal.putImage(path, album: 'Nivens');
+      } catch (_) {}
     }
     return paths;
   }

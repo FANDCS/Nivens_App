@@ -315,7 +315,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             icon: const Icon(Icons.draw_outlined),
             tooltip: tr(context, el: 'Σχολιασμός (ζωγραφιά και κείμενο)', en: 'Annotate (draw and text)'),
             onPressed: () => Navigator.of(context).push(MaterialPageRoute(
-              builder: (_) => PdfAnnotateScreen(filePath: widget.filePath, title: widget.title),
+              builder: (_) => PdfAnnotateScreen(filePath: widget.filePath, title: widget.title, initialPage: _page - 1),
             )),
           ),
           IconButton(
